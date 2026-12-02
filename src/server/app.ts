@@ -7,9 +7,9 @@ import { z } from 'zod';
 import { openDb } from './db/index.js';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { readApiKeys as readApiKeysFromDisk, readUsageHistorySince as readUsageHistorySinceFromDisk } from './parsers/reader.js';
-import { summarizeKeyUsage } from './services/usage.js';
-import { ingestUsageHistory, readStoredUsageForKeys } from './services/usageStore.js';
+import { iterateUsageHistorySince, readApiKeys as readApiKeysFromDisk, readUsageHistorySince as readUsageHistorySinceFromDisk } from './parsers/reader.js';
+import { multiplierEventsForPolicy, summarizeAggregatedKeyUsage } from './services/usage.js';
+import { aggregateStoredUsageForKeys, ingestUsageHistory } from './services/usageStore.js';
 import { startOfVietnamDayUtc } from './utils/time.js';
 import { startWatcher } from './services/watcher.js';
 import { createFinalFallbackStore } from './services/finalFallback.js';
@@ -24,6 +24,7 @@ import { nineRouterLogMetrics } from './services/nineRouterLogMetrics.js';
 import { resolvedPolicies as readResolvedPolicies, usageFiltersForPolicies, usageImportSince } from './services/policyUsage.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerProxyRoutes } from './routes/proxy.js';
+import { publicKeyCheckResult, registerPublicUsageApi } from './services/publicUsageApi.js';
 
 export type ServerAppOptions = {
   adminPassword?: string;
@@ -43,7 +44,7 @@ const sessionMaxAge = Number(process.env.SESSION_MAX_AGE_SECONDS ?? 60 * 60 * 24
 const secureCookie = process.env.COOKIE_SECURE === 'true' || (process.env.COOKIE_SECURE !== 'false' && process.env.NODE_ENV === 'production');
 const allowedOrigins = new Set((process.env.CORS_ORIGINS ?? 'http://localhost:5173,http://127.0.0.1:5173').split(',').map(o => o.trim()).filter(Boolean));
 const nineRouterUpstream = (process.env.NINE_ROUTER_UPSTREAM ?? 'http://127.0.0.1:20128').replace(/\/$/, '');
-const app = Fastify({ logger: true });
+const app = Fastify({ logger: true, trustProxy: process.env.TRUST_PROXY || false });
 const db = openDb(options.dbPath);
 const fetchImpl = options.fetchImpl ?? fetch;
 const readApiKeys = options.readApiKeys ?? readApiKeysFromDisk;
@@ -73,20 +74,26 @@ const usageRefreshMinIntervalMs = Number(process.env.USAGE_REFRESH_MIN_INTERVAL_
 const usageRefreshOverlapMs = Number(process.env.USAGE_REFRESH_OVERLAP_MS ?? 5 * 60_000);
 const usageSummaryCacheTtlMs = Number(process.env.USAGE_SUMMARY_CACHE_TTL_MS ?? 15_000);
 let lastUsageRefreshAt = 0;
-let usageSummaryCache: { createdAt: number; data: ReturnType<typeof summarizeKeyUsage> } | null = null;
+let usageSummaryCache: { createdAt: number; data: ReturnType<typeof summarizeAggregatedKeyUsage> } | null = null;
 
 function refreshUsageStore(force = false) {
   const now = Date.now();
   if (!force && lastUsageRefreshAt && now - lastUsageRefreshAt < usageRefreshMinIntervalMs) return 0;
-  const rows = readUsageHistorySince(usageImportSince(db, usageRefreshOverlapMs));
-  const inserted = ingestUsageHistory(db, rows);
+  const since = usageImportSince(db, usageRefreshOverlapMs);
+  let inserted = 0;
+  if (options.readUsageHistorySince) {
+    const rows = readUsageHistorySince(since);
+    for (let offset = 0; offset < rows.length; offset += 5000) inserted += ingestUsageHistory(db, rows.slice(offset, offset + 5000));
+  } else {
+    for (const batch of iterateUsageHistorySince(since)) inserted += ingestUsageHistory(db, batch);
+  }
   lastUsageRefreshAt = now;
   return inserted;
 }
 
 function invalidateUsageSummaryCache() { usageSummaryCache = null; }
 
-function sortUsageSummaries(data: ReturnType<typeof summarizeKeyUsage>) {
+function sortUsageSummaries(data: ReturnType<typeof summarizeAggregatedKeyUsage>) {
   return data.sort((a, b) => {
     const rank = { danger: 0, expired: 1, warning: 2, unlimited: 3, ok: 4, inactive: 5 } as const;
     return rank[a.status] - rank[b.status] || (Date.parse(b.lastUsageAt ?? '') || 0) - (Date.parse(a.lastUsageAt ?? '') || 0) || (b.percentOfLimit ?? -1) - (a.percentOfLimit ?? -1);
@@ -99,8 +106,13 @@ function usageResponse() {
   const keys = ensurePolicies();
   refreshUsageStore();
   const policies = readResolvedPolicies(db, { imageDailyUsageForKey: () => 0 });
-  const usage = readStoredUsageForKeys(db, usageFiltersForPolicies(keys, policies));
-  const data = sortUsageSummaries(summarizeKeyUsage(keys, usage, policies));
+  const policyById = new Map(policies.map(policy => [policy.key_id, policy]));
+  const keyIdByApiKey = new Map(keys.map(key => [key.key, key.id]));
+  const usage = aggregateStoredUsageForKeys(db, usageFiltersForPolicies(keys, policies).map(filter => {
+    const policy = policyById.get(keyIdByApiKey.get(filter.apiKey) ?? '');
+    return { ...filter, events: multiplierEventsForPolicy(policy) };
+  }));
+  const data = sortUsageSummaries(summarizeAggregatedKeyUsage(keys, usage, policies));
   usageSummaryCache = { createdAt: Date.now(), data };
   return data;
 }
@@ -113,8 +125,8 @@ function maybeUnlockQuotaAfterPolicyChange(keyId: string) {
   if (!key) return;
   const policies = readResolvedPolicies(db, { imageDailyUsageForKey: () => 0 });
   const policy = policies.find(p => p.key_id === keyId);
-  const usage = readStoredUsageForKeys(db, [{ apiKey: key.key, sinceIso: policy?.window_start }]);
-  const summary = summarizeKeyUsage([key], usage, policy ? [policy] : []).at(0);
+  const usage = aggregateStoredUsageForKeys(db, [{ apiKey: key.key, sinceIso: policy?.window_start, untilIso: policy?.window_end, events: multiplierEventsForPolicy(policy) }]);
+  const summary = summarizeAggregatedKeyUsage([key], usage, policy ? [policy] : []).at(0);
   if (!summary) return;
   const unlock = maybeUnlockQuotaLockout(db, summary, { hardDisable: process.env.HARD_DISABLE === 'true' });
   if (unlock.unlocked) app.log.info({ keyId, enableChanged: unlock.enableResult?.changed ?? false }, 'quota lockout cleared after policy update');
@@ -141,15 +153,24 @@ app.post('/api/public/key-check', async (req, reply) => {
   if (!match) return reply.code(404).send({ error: 'key not found' });
   refreshUsageStore();
   const policy = readResolvedPolicies(db, { imageDailyUsageForKey: () => 0 }).find(p => p.key_id === match.id);
-  const usage = readStoredUsageForKeys(db, [{ apiKey: match.key, sinceIso: policy?.window_start }]);
-  const summary = summarizeKeyUsage([match], usage, policy ? [policy] : []).at(0);
+  const usage = aggregateStoredUsageForKeys(db, [{ apiKey: match.key, sinceIso: policy?.window_start, untilIso: policy?.window_end, events: multiplierEventsForPolicy(policy) }]);
+  const summary = summarizeAggregatedKeyUsage([match], usage, policy ? [policy] : []).at(0);
   if (!summary) return reply.code(404).send({ error: 'key not found' });
   if (!match.isActive) {
     const reason = autoDisabledReason(match.id) ?? lastDisableAuditMessage(match.id);
     if (reason) summary.statusReason = reason;
   }
-  const { modelUsage: _modelUsage, models: _models, allowedModels: _allowedModels, ...publicSummary } = summary;
-  return publicSummary;
+  return publicKeyCheckResult(summary);
+});
+
+registerPublicUsageApi(app, {
+  db,
+  findKey: findPublicKeyAny,
+  getPolicies: () => {
+    ensurePolicies();
+    return readResolvedPolicies(db);
+  },
+  refreshUsage: () => { refreshUsageStore(); },
 });
 
 await registerProxyRoutes(app, {
@@ -181,8 +202,16 @@ await registerAdminRoutes(app, {
   hardDisable: () => process.env.HARD_DISABLE === 'true',
 });
 
-if (!options.disableBackgroundJobs && process.env.WATCHER_ENABLED !== 'false') startWatcher(db, Number(process.env.WATCH_INTERVAL_MS ?? 60_000), { hardDisable: process.env.HARD_DISABLE === 'true' });
+const watcherTimer = !options.disableBackgroundJobs && process.env.WATCHER_ENABLED !== 'false'
+  ? startWatcher(db, Number(process.env.WATCH_INTERVAL_MS ?? 60_000), { hardDisable: process.env.HARD_DISABLE === 'true' })
+  : undefined;
 if (!options.disableBackgroundJobs) nineRouterLogMetrics.start();
+
+app.addHook('onClose', async () => {
+  if (watcherTimer) clearInterval(watcherTimer);
+  if (!options.disableBackgroundJobs) nineRouterLogMetrics.stop();
+  db.close();
+});
 
 if (fs.existsSync(webRoot)) app.setNotFoundHandler(async (req, reply) => {
   const pathname = (req.raw.url ?? '').split('?')[0] ?? '';

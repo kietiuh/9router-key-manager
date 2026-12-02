@@ -1,5 +1,6 @@
 import type { ApiKeyRecord, KeyUsageSummary, UsageRecord } from '../../shared/types.js';
 import { maskSecret } from '../utils/mask.js';
+import type { AggregatedUsage } from './usageStore.js';
 
 export type Policy = {
   key_id: string;
@@ -18,6 +19,16 @@ export type Policy = {
   usage_multiplier_events?: Array<{ multiplier: number; effective_at: string }> | null;
   allowed_models_json?: string | null;
 };
+
+export function multiplierEventsForPolicy(policy: Pick<Policy, 'usage_multiplier_events' | 'usage_multiplier' | 'usage_multiplier_effective_at'> | undefined) {
+  const multiplier = Math.max(0, policy?.usage_multiplier ?? 1);
+  const effectiveAt = policy?.usage_multiplier_effective_at ?? null;
+  return (policy?.usage_multiplier_events?.length
+    ? policy.usage_multiplier_events
+    : (effectiveAt ? [{ multiplier, effective_at: effectiveAt }] : []))
+    .filter(event => event.effective_at)
+    .sort((a, b) => a.effective_at.localeCompare(b.effective_at));
+}
 
 function dedupeSignature(r: UsageRecord): string {
   const t = r.tokens ?? {};
@@ -83,7 +94,7 @@ export function summarizeKeyUsage(keys: ApiKeyRecord[], usage: UsageRecord[], po
     const modelUsage = new Map<string, { req: number; prompt: number; completion: number; lastUsageAt: string | null }>();
     const multiplier = Math.max(0, p?.usage_multiplier ?? 1);
     const multiplierEffectiveAt = p?.usage_multiplier_effective_at ?? null;
-    const multiplierEvents = (p?.usage_multiplier_events?.length ? p.usage_multiplier_events : (multiplierEffectiveAt ? [{ multiplier, effective_at: multiplierEffectiveAt }] : [])).filter(e => e.effective_at).sort((a, b) => a.effective_at.localeCompare(b.effective_at));
+    const multiplierEvents = multiplierEventsForPolicy(p);
     const deduped = new Map<string, UsageRecord>();
     let duplicateRequests = 0, duplicateTokens = 0;
     for (const r of usageByApiKey.get(key.key) ?? []) {
@@ -181,6 +192,115 @@ export function summarizeKeyUsage(keys: ApiKeyRecord[], usage: UsageRecord[], po
       firstUsageAt, lastUsageAt,
       models: Object.fromEntries([...models.entries()].sort((a,b)=>b[1]-a[1])),
       modelUsage: [...modelUsage.entries()].map(([model, stats]) => ({ model, ...stats })).sort((a,b)=>b.req-a.req),
+    };
+  });
+}
+
+export function summarizeAggregatedKeyUsage(keys: ApiKeyRecord[], usage: AggregatedUsage[], policies: Policy[], nowIso = new Date().toISOString()): KeyUsageSummary[] {
+  const policyById = new Map(policies.map(policy => [policy.key_id, policy]));
+  const usageByKey = new Map<string, AggregatedUsage[]>();
+  for (const row of usage) {
+    const rows = usageByKey.get(row.key) ?? [];
+    rows.push(row);
+    usageByKey.set(row.key, rows);
+  }
+
+  return keys.map(key => {
+    const policy = policyById.get(key.id);
+    const models = new Map<string, {
+      req: number; prompt: number; completion: number; total: number;
+      cacheRead: number; cacheCreation: number; reasoning: number;
+      actualPrompt: number; actualCompletion: number; actualTotal: number;
+      actualCacheRead: number; actualCacheCreation: number; actualReasoning: number;
+      cost: number; firstUsageAt: string | null; lastUsageAt: string | null;
+      firstUsageId: number | null; duplicateRequests: number; duplicateTokens: number;
+    }>();
+
+    for (const row of usageByKey.get(key.key) ?? []) {
+      const model = models.get(row.model) ?? {
+        req: 0, prompt: 0, completion: 0, total: 0, cacheRead: 0, cacheCreation: 0, reasoning: 0,
+        actualPrompt: 0, actualCompletion: 0, actualTotal: 0, actualCacheRead: 0, actualCacheCreation: 0, actualReasoning: 0,
+        cost: 0, firstUsageAt: null, lastUsageAt: null, firstUsageId: null, duplicateRequests: 0, duplicateTokens: 0,
+      };
+      model.req += row.requests;
+      model.prompt += row.prompt;
+      model.completion += row.completion;
+      model.total += row.total;
+      model.cacheRead += row.cacheRead;
+      model.cacheCreation += row.cacheCreation;
+      model.reasoning += row.reasoning;
+      model.actualPrompt += row.actualPrompt;
+      model.actualCompletion += row.actualCompletion;
+      model.actualTotal += row.actualTotal;
+      model.actualCacheRead += row.actualCacheRead;
+      model.actualCacheCreation += row.actualCacheCreation;
+      model.actualReasoning += row.actualReasoning;
+      model.cost += row.cost;
+      model.duplicateRequests += row.duplicateRequests;
+      model.duplicateTokens += row.duplicateTokens;
+      if (row.firstUsageAt && (!model.firstUsageAt || row.firstUsageAt < model.firstUsageAt || (row.firstUsageAt === model.firstUsageAt && row.firstUsageId != null && (model.firstUsageId == null || row.firstUsageId < model.firstUsageId)))) {
+        model.firstUsageAt = row.firstUsageAt;
+        model.firstUsageId = row.firstUsageId;
+      }
+      if (row.lastUsageAt && (!model.lastUsageAt || row.lastUsageAt > model.lastUsageAt)) model.lastUsageAt = row.lastUsageAt;
+      models.set(row.model, model);
+    }
+
+    const modelEntries = [...models.entries()].sort((a, b) => b[1].req - a[1].req
+      || (a[1].firstUsageAt ?? '').localeCompare(b[1].firstUsageAt ?? '')
+      || (a[1].firstUsageId ?? 0) - (b[1].firstUsageId ?? 0));
+    const sum = (field: 'req' | 'prompt' | 'completion' | 'total' | 'cacheRead' | 'cacheCreation' | 'reasoning' | 'actualPrompt' | 'actualCompletion' | 'actualTotal' | 'actualCacheRead' | 'actualCacheCreation' | 'actualReasoning' | 'duplicateRequests' | 'duplicateTokens') =>
+      modelEntries.reduce((total, [, model]) => total + model[field], 0);
+    const firstUsageAt = modelEntries.reduce<string | null>((first, [, model]) => model.firstUsageAt && (!first || model.firstUsageAt < first) ? model.firstUsageAt : first, null);
+    const lastUsageAt = modelEntries.reduce<string | null>((last, [, model]) => model.lastUsageAt && (!last || model.lastUsageAt > last) ? model.lastUsageAt : last, null);
+    const cost = modelEntries.reduce((total, [, model]) => total + model.cost, 0);
+    const req = sum('req');
+    const total = sum('total');
+    const limit = policy?.token_limit ?? null;
+    const percent = limit ? total / limit * 100 : null;
+    const expired = !!policy?.expires_at && policy.expires_at <= nowIso;
+    const status = !key.isActive ? 'inactive'
+      : expired ? 'expired'
+      : percent != null && percent >= 100 ? 'danger'
+      : percent != null && percent >= 80 ? 'warning'
+      : !limit ? 'unlimited'
+      : 'ok';
+    const statusReason = !key.isActive ? 'Key is inactive'
+      : expired ? 'Key is expired'
+      : percent != null && percent >= 100 ? 'Token limit reached'
+      : percent != null && percent >= 80 ? 'Token usage above 80%'
+      : !limit ? 'No token limit configured'
+      : 'Healthy';
+
+    return {
+      keyId: key.id,
+      name: policy?.name ?? key.name,
+      keyMasked: maskSecret(key.key),
+      isActive: key.isActive,
+      status,
+      statusReason,
+      windowStart: policy?.window_start ?? '1970-01-01T00:00:00.000Z',
+      windowEnd: policy?.window_end ?? null,
+      resetPolicy: policy?.reset_policy ?? 'manual',
+      expiresAt: policy?.expires_at ?? null,
+      tokenLimit: limit,
+      imageDailyLimit: policy?.image_daily_limit ?? null,
+      imageDailyUsed: Number(policy?.image_daily_used ?? 0),
+      actionOnLimit: policy?.action_on_limit ?? 'alert',
+      allowFinalFallback: policy?.allow_final_fallback == null ? true : Number(policy.allow_final_fallback) !== 0,
+      allowedModels: parseAllowedModels(policy?.allowed_models_json),
+      usageMultiplier: Math.max(0, policy?.usage_multiplier ?? 1),
+      usageMultiplierEffectiveAt: policy?.usage_multiplier_effective_at ?? null,
+      actualPrompt: sum('actualPrompt'), actualCompletion: sum('actualCompletion'), actualTotal: sum('actualTotal'),
+      actualCacheRead: sum('actualCacheRead'), actualCacheCreation: sum('actualCacheCreation'), actualReasoning: sum('actualReasoning'),
+      dedupedRequests: req, duplicateRequests: sum('duplicateRequests'), duplicateTokens: sum('duplicateTokens'),
+      req, prompt: sum('prompt'), completion: sum('completion'), total,
+      cacheRead: sum('cacheRead'), cacheCreation: sum('cacheCreation'), reasoning: sum('reasoning'), cost,
+      percentOfLimit: percent,
+      firstUsageAt,
+      lastUsageAt,
+      models: Object.fromEntries(modelEntries.map(([model, stats]) => [model, stats.req])),
+      modelUsage: modelEntries.map(([model, stats]) => ({ model, req: stats.req, prompt: stats.prompt, completion: stats.completion, lastUsageAt: stats.lastUsageAt })),
     };
   });
 }

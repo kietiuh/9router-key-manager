@@ -10,11 +10,11 @@ describe('KeyManagerPublicApi', () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const fetchFn = async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), init: init ?? {} });
-      return jsonResponse(200, { keyId: 'k1', name: 'Client A', keyMasked: 'sk-a...test', status: 'ok', total: 100, tokenLimit: 1000 });
+      return jsonResponse(200, { name: 'Client A', status: 'ok', statusReason: 'Healthy', isActive: true, total: 100, prompt: 60, completion: 40, req: 2, tokenLimit: 1000, percentOfLimit: 10, resetPolicy: 'daily', windowEnd: null, expiresAt: null, lastUsageAt: null, keyId: 'must-not-be-used', usageMultiplier: 12 });
     };
     const api = new KeyManagerPublicApi({ baseUrl: 'http://127.0.0.1:3000', fetchFn });
 
-    await expect(api.checkKey('sk-secret')).resolves.toMatchObject({ keyId: 'k1', total: 100 });
+    await expect(api.checkKey('sk-secret')).resolves.toMatchObject({ keyId: '', keyMasked: 'sk-…', total: 100, prompt: 60, completion: 40, usageMultiplier: 1 });
     expect(calls[0].url).toBe('http://127.0.0.1:3000/api/public/key-check');
     expect(calls[0].init.method).toBe('POST');
     expect(calls[0].init.body).toBe(JSON.stringify({ key: 'sk-secret' }));

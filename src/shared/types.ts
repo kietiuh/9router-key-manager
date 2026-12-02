@@ -75,6 +75,10 @@ export type KeyUsageSummary = {
   modelUsage: ModelUsageSummary[];
 };
 
+export type PublicKeyCheckResult = Pick<KeyUsageSummary,
+  'name' | 'status' | 'statusReason' | 'isActive' | 'tokenLimit' | 'total' | 'prompt' | 'completion' |
+  'percentOfLimit' | 'expiresAt' | 'lastUsageAt' | 'resetPolicy' | 'windowEnd' | 'req'>;
+
 export type ConfigStatus = {
   ok: boolean;
   nineRouterDir: string;

@@ -23,12 +23,13 @@ export function enqueueBotQuotaAlertJobs(db: Database.Database, summaries: KeyUs
 
   const keyByApiKey = new Map(keys.map(key => [key.key, key]));
   const summaryByKeyId = new Map(summaries.map(summary => [summary.keyId, summary]));
-  const subscribers = db.prepare(`
+  const subscribersPage = db.prepare(`
     SELECT u.telegram_user_id, u.chat_id, u.api_key, s.alert_threshold_percent
     FROM bot_users u
     JOIN bot_user_settings s ON s.telegram_user_id = u.telegram_user_id
-    WHERE s.alerts_enabled = 1 AND u.api_key IS NOT NULL AND u.api_key != ''
-  `).all() as AlertSubscriberRow[];
+    WHERE s.alerts_enabled = 1 AND u.api_key IS NOT NULL AND u.api_key != '' AND u.telegram_user_id > ?
+    ORDER BY u.telegram_user_id ASC LIMIT 500
+  `);
 
   const alreadySent = db.prepare(`
     SELECT 1 FROM bot_quota_alerts
@@ -68,5 +69,13 @@ export function enqueueBotQuotaAlertJobs(db: Database.Database, summaries: KeyUs
     return inserted;
   });
 
-  return tx(subscribers);
+  let inserted = 0;
+  let lastUserId = 0;
+  while (true) {
+    const subscribers = subscribersPage.all(lastUserId) as AlertSubscriberRow[];
+    if (!subscribers.length) break;
+    inserted += tx(subscribers);
+    lastUserId = subscribers[subscribers.length - 1].telegram_user_id;
+  }
+  return inserted;
 }

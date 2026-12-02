@@ -42,6 +42,93 @@ export type KeyManagerStorageMaintenanceSummary = {
   };
 };
 
+export type AutoEnableSkipPruneSummary = {
+  applied: boolean;
+  rowsToDelete: number;
+  rowsDeleted: number;
+  batchSize: number;
+};
+
+const AUTO_ENABLE_SKIP = 'auto.enable.skip';
+const MAINTENANCE_BATCH_SIZE = 5000;
+
+export type RequestUsageRetentionSummary = {
+  applied: boolean;
+  retentionDays: number;
+  cutoff: string;
+  rowsToDelete: number;
+  rowsDeleted: number;
+  batchSize: number;
+};
+
+export function pruneRequestUsageLogs(
+  db: Database.Database,
+  options: { apply: boolean; retentionDays: number; nowIso?: string },
+): RequestUsageRetentionSummary {
+  const cutoff = new Date(Date.parse(options.nowIso ?? new Date().toISOString()) - options.retentionDays * 24 * 60 * 60 * 1000).toISOString();
+  const count = db.prepare('SELECT COUNT(*) AS count FROM request_usage_log WHERE created_at < ?').get(cutoff) as { count: number };
+  const summary = {
+    applied: options.apply,
+    retentionDays: options.retentionDays,
+    cutoff,
+    rowsToDelete: Number(count.count),
+    rowsDeleted: 0,
+    batchSize: MAINTENANCE_BATCH_SIZE,
+  };
+  if (!options.apply) return summary;
+
+  const selectBatch = db.prepare('SELECT id FROM request_usage_log WHERE created_at < ? ORDER BY created_at ASC, id ASC LIMIT ?');
+  const deleteRow = db.prepare('DELETE FROM request_usage_log WHERE id = ?');
+  const deleteBatch = db.transaction(() => {
+    const rows = selectBatch.all(cutoff, MAINTENANCE_BATCH_SIZE) as Array<{ id: number }>;
+    for (const row of rows) summary.rowsDeleted += Number(deleteRow.run(row.id).changes || 0);
+    return rows.length;
+  });
+  let batchCount: number;
+  do { batchCount = deleteBatch(); } while (batchCount > 0);
+  return summary;
+}
+
+export function pruneAutoEnableSkipAuditRows(
+  db: Database.Database,
+  options: { apply: boolean },
+): AutoEnableSkipPruneSummary {
+  const count = db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM audit_log
+    WHERE action = ?
+      AND id NOT IN (
+        SELECT MAX(id) FROM audit_log WHERE action = ? GROUP BY key_id
+      )
+  `).get(AUTO_ENABLE_SKIP, AUTO_ENABLE_SKIP) as { count: number };
+  const summary = {
+    applied: options.apply,
+    rowsToDelete: Number(count.count),
+    rowsDeleted: 0,
+    batchSize: MAINTENANCE_BATCH_SIZE,
+  };
+  if (!options.apply) return summary;
+
+  const selectBatch = db.prepare(`
+    SELECT id FROM audit_log
+    WHERE action = ?
+      AND id NOT IN (
+        SELECT MAX(id) FROM audit_log WHERE action = ? GROUP BY key_id
+      )
+    ORDER BY id ASC LIMIT ?
+  `);
+  const deleteRow = db.prepare('DELETE FROM audit_log WHERE id = ?');
+  const deleteBatch = db.transaction(() => {
+    const rows = selectBatch.all(AUTO_ENABLE_SKIP, AUTO_ENABLE_SKIP, MAINTENANCE_BATCH_SIZE) as Array<{ id: number }>;
+    for (const row of rows) summary.rowsDeleted += Number(deleteRow.run(row.id).changes || 0);
+    return rows.length;
+  });
+
+  let batchCount: number;
+  do { batchCount = deleteBatch(); } while (batchCount > 0);
+  return summary;
+}
+
 function part(value: unknown, fallback = ''): string {
   if (value === null || value === undefined) return fallback;
   return String(value);

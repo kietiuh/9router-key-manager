@@ -32,12 +32,13 @@ describe('policy usage helpers', () => {
   it('maps usage filters from key ids to policy windows', () => {
     const filters = usageFiltersForPolicies(
       [{ id: 'a', key: 'sk-a' }, { id: 'b', key: 'sk-b' }],
-      [{ key_id: 'a', window_start: '2026-06-04T00:00:00.000Z' }],
+      [{ key_id: 'a', window_start: '2026-06-04T00:00:00.000Z', window_end: '2026-06-05T00:00:00.000Z' }],
     );
 
+    // window_end must be forwarded so usage after a finite custom window is excluded.
     expect(filters).toEqual([
-      { apiKey: 'sk-a', sinceIso: '2026-06-04T00:00:00.000Z' },
-      { apiKey: 'sk-b', sinceIso: undefined },
+      { apiKey: 'sk-a', sinceIso: '2026-06-04T00:00:00.000Z', untilIso: '2026-06-05T00:00:00.000Z' },
+      { apiKey: 'sk-b', sinceIso: undefined, untilIso: null },
     ]);
   });
 

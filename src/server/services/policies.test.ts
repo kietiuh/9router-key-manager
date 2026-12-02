@@ -9,8 +9,9 @@ function summary(partial: Partial<KeyUsageSummary>): KeyUsageSummary {
     keyId: 'a', name: 'A', keyMasked: 'sk-…', isActive: true, status: 'ok', statusReason: 'Healthy',
     windowStart: '2026-01-01T00:00:00.000Z', windowEnd: null, resetPolicy: 'manual', expiresAt: null,
     tokenLimit: 100, actionOnLimit: 'alert', allowFinalFallback: true, usageMultiplier: 1, usageMultiplierEffectiveAt: null,
-    actualPrompt: 0, actualCompletion: 0, actualTotal: 0, dedupedRequests: 1, duplicateRequests: 0, duplicateTokens: 0,
-    req: 1, prompt: 0, completion: 0, total: 0, cost: 0,
+    actualPrompt: 0, actualCompletion: 0, actualTotal: 0, actualCacheRead: 0, actualCacheCreation: 0, actualReasoning: 0,
+    dedupedRequests: 1, duplicateRequests: 0, duplicateTokens: 0,
+    req: 1, prompt: 0, completion: 0, total: 0, cacheRead: 0, cacheCreation: 0, reasoning: 0, cost: 0,
     percentOfLimit: 0, firstUsageAt: null, lastUsageAt: null, models: {}, modelUsage: [], ...partial
   };
 }

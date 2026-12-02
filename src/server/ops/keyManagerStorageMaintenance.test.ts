@@ -4,7 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { migrate } from '../db/schema.js';
-import { canonicalUsageSignatureFromRow, maintainKeyManagerStorage } from './keyManagerStorageMaintenance.js';
+import {
+  canonicalUsageSignatureFromRow,
+  maintainKeyManagerStorage,
+  pruneAutoEnableSkipAuditRows,
+  pruneRequestUsageLogs,
+} from './keyManagerStorageMaintenance.js';
 
 const tempDirs: string[] = [];
 
@@ -113,5 +118,71 @@ describe('keyManagerStorageMaintenance', () => {
     expect(fs.existsSync(path.join(dir, expiredFile))).toBe(false);
     expect(fs.existsSync(path.join(dir, activeFile))).toBe(true);
     expect(d.prepare('SELECT output_file FROM image_usage_events WHERE expires_at < ?').get('2026-05-09T00:00:00.000Z')).toMatchObject({ output_file: null });
+  });
+});
+
+describe('pruneAutoEnableSkipAuditRows', () => {
+  it('keeps the latest skip per key and deletes in repeated batches', () => {
+    const db = new Database(':memory:');
+    migrate(db);
+    try {
+      const insert = db.prepare('INSERT INTO audit_log (key_id, action, message) VALUES (?, ?, ?)');
+      const addRows = db.transaction(() => {
+        for (let index = 0; index < 10_001; index += 1) insert.run('key-a', 'auto.enable.skip', `skip ${index}`);
+        insert.run('key-b', 'auto.enable.skip', 'skip b 1');
+        insert.run('key-b', 'auto.enable.skip', 'skip b 2');
+        insert.run('key-a', 'policy.update', 'keep other action');
+      });
+      addRows();
+
+      expect(pruneAutoEnableSkipAuditRows(db, { apply: false })).toMatchObject({
+        applied: false,
+        rowsToDelete: 10_001,
+        rowsDeleted: 0,
+        batchSize: 5000,
+      });
+      expect(pruneAutoEnableSkipAuditRows(db, { apply: true })).toMatchObject({
+        applied: true,
+        rowsToDelete: 10_001,
+        rowsDeleted: 10_001,
+      });
+      expect(db.prepare("SELECT key_id, message FROM audit_log WHERE action = 'auto.enable.skip' ORDER BY id").all())
+        .toEqual([{ key_id: 'key-a', message: 'skip 10000' }, { key_id: 'key-b', message: 'skip b 2' }]);
+      expect(db.prepare("SELECT COUNT(*) count FROM audit_log WHERE action = 'policy.update'").get())
+        .toMatchObject({ count: 1 });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('pruneRequestUsageLogs', () => {
+  it('reports old request rows in dry-run and deletes them in bounded batches', () => {
+    const db = new Database(':memory:');
+    migrate(db);
+    try {
+      const insert = db.prepare('INSERT INTO request_usage_log (key_id, endpoint, status_code, created_at) VALUES (?, ?, ?, ?)');
+      const addRows = db.transaction(() => {
+        for (let index = 0; index < 5002; index += 1) insert.run('key-a', '/v1/chat/completions', 200, '2026-01-01T00:00:00.000Z');
+        insert.run('key-a', '/v1/chat/completions', 200, '2026-02-28T00:00:00.000Z');
+      });
+      addRows();
+      const options = { retentionDays: 30, nowIso: '2026-03-01T00:00:00.000Z' };
+
+      expect(pruneRequestUsageLogs(db, { ...options, apply: false })).toMatchObject({
+        applied: false,
+        rowsToDelete: 5002,
+        rowsDeleted: 0,
+        batchSize: 5000,
+      });
+      expect(pruneRequestUsageLogs(db, { ...options, apply: true })).toMatchObject({
+        applied: true,
+        rowsToDelete: 5002,
+        rowsDeleted: 5002,
+      });
+      expect(db.prepare('SELECT COUNT(*) count FROM request_usage_log').get()).toMatchObject({ count: 1 });
+    } finally {
+      db.close();
+    }
   });
 });

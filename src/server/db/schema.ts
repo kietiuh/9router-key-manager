@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 
 export function migrate(db: Database.Database): void {
   db.pragma('journal_mode = WAL');
+  db.pragma('journal_size_limit = 67108864');
   db.exec(`
     CREATE TABLE IF NOT EXISTS key_policies (
       key_id TEXT PRIMARY KEY,
@@ -36,6 +37,7 @@ export function migrate(db: Database.Database): void {
       message TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE INDEX IF NOT EXISTS idx_audit_log_action_key_id ON audit_log (action, key_id, id);
     CREATE TABLE IF NOT EXISTS alert_state (
       key_id TEXT NOT NULL,
       action TEXT NOT NULL,
@@ -88,6 +90,20 @@ export function migrate(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_usage_events_key_time ON usage_events (api_key, timestamp);
     CREATE INDEX IF NOT EXISTS idx_usage_events_time ON usage_events (timestamp);
+    CREATE TABLE IF NOT EXISTS request_usage_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      key_id TEXT NOT NULL,
+      requested_model TEXT,
+      served_model TEXT,
+      endpoint TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      prompt_tokens INTEGER,
+      completion_tokens INTEGER,
+      total_tokens INTEGER,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_request_usage_log_key_time ON request_usage_log (key_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_request_usage_log_time ON request_usage_log (created_at, id);
     CREATE TABLE IF NOT EXISTS image_usage_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       key_id TEXT,

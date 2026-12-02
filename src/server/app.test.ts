@@ -393,13 +393,16 @@ describe('server app routes', () => {
 
     expect(res.statusCode).toBe(200);
     const body = res.json();
-    expect(body).not.toHaveProperty('allowedModels');
+    expect(Object.keys(body).sort()).toEqual([
+      'name', 'status', 'statusReason', 'isActive', 'tokenLimit', 'total', 'prompt', 'completion',
+      'percentOfLimit', 'expiresAt', 'lastUsageAt', 'resetPolicy', 'windowEnd', 'req',
+    ].sort());
   });
 
   it('allows a whitelisted incoming model even when rewrite maps it to a non-whitelisted target', async () => {
     const calls: Array<{ model: string; url: string }> = [];
     const key = { id: 'key-rewrite-via-whitelist', name: 'Rewrite via whitelist', key: 'sk-rewrite-via-whitelist', isActive: true };
-    const { instance: server } = await app({
+    const { instance: server, dbPath } = await app({
       readApiKeys: () => [key],
       fetchImpl: async (input, init) => {
         const upstreamUrl = String(input);
@@ -439,6 +442,10 @@ describe('server app routes', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].model).toBe('super/claude-opus-4.8');
     expect(calls[0].url).toMatch(/\/v1\/chat\/completions$/);
+    const db = new Database(dbPath);
+    expect(db.prepare('SELECT requested_model, served_model, prompt_tokens, completion_tokens, total_tokens FROM request_usage_log WHERE key_id = ?').get(key.id))
+      .toEqual({ requested_model: 'claude-opus-4.8', served_model: 'super/claude-opus-4.8', prompt_tokens: null, completion_tokens: null, total_tokens: null });
+    db.close();
   });
 
   describe('/api/keys/:keyId/usage-events', () => {
@@ -607,6 +614,31 @@ describe('server app routes', () => {
       expect(body.usage.total_tokens).toBe(300);
       expect(body.usage.cache_read_input_tokens).toBe(160);
       expect(body.usage.reasoning_tokens).toBe(24);
+      const logged = new Database(dbPath);
+      expect(logged.prepare('SELECT requested_model, served_model, prompt_tokens, completion_tokens, total_tokens FROM request_usage_log WHERE key_id = ?').get(key.id))
+        .toEqual({ requested_model: 'm', served_model: 'm', prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 });
+      logged.close();
+    });
+
+    it('writes one requested-model log entry when the upstream fails before returning a body', async () => {
+      const key = { id: 'k-failed-log', name: 'K', key: 'sk-failed-log', isActive: true };
+      const { instance: server, dbPath } = await app({
+        readApiKeys: () => [key],
+        fetchImpl: async () => { throw new Error('upstream unavailable'); },
+      });
+      const response = await server.inject({
+        method: 'POST',
+        url: '/v1/chat/completions',
+        headers: { authorization: `Bearer ${key.key}`, 'content-type': 'application/json' },
+        payload: { model: 'customer/model', messages: [] },
+      });
+      expect(response.statusCode).toBe(502);
+
+      const db = new Database(dbPath);
+      expect(db.prepare('SELECT requested_model, status_code, prompt_tokens, completion_tokens, total_tokens FROM request_usage_log WHERE key_id = ?').get(key.id))
+        .toEqual({ requested_model: 'customer/model', status_code: 502, prompt_tokens: null, completion_tokens: null, total_tokens: null });
+      expect(db.prepare('SELECT COUNT(*) count FROM request_usage_log WHERE key_id = ?').get(key.id)).toMatchObject({ count: 1 });
+      db.close();
     });
 
     it('passes through JSON body unchanged when multiplier is 1', async () => {
@@ -704,6 +736,9 @@ describe('server app routes', () => {
         payload: { model: 'm', messages: [] },
       });
       expect(res.statusCode).toBe(200);
+      // Regression: streamed responses must keep upstream and proxy headers.
+      expect(res.headers['content-type']).toContain('text/event-stream');
+      expect(res.headers['x-upstream-time-ms']).toBeDefined();
       const body = res.body;
       expect(body).toContain('"id":"1"');
       expect(body).toContain('"content":"hi"');

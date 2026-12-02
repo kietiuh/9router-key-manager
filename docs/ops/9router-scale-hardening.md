@@ -1,106 +1,95 @@
-# 9router Scale Hardening
+# 9router Scale Hardening and Deploy Runbook
 
-This runbook keeps the current single-VPS GoCinema deployment scalable without moving off SQLite before it is necessary.
+## Production layout
 
-## Current Architecture
+- The service account is `nine-router`.
+- The key-manager and `gocinema-assistant-bot` run from `/srv/9router/9router-key-manager-migrated`.
+- The key-manager listens on `127.0.0.1:13002`.
+- Caddy reads `/etc/caddy/9router-migration.caddy`. It serves `9router.flowgiare.com` for `/v1/*` and `admin.flowgiare.com` for the admin application.
+- The key-manager proxies requests to 9router at `127.0.0.1:20128`.
 
-- Caddy is the public entry point on ports 80 and 443.
-- `gocinema.io.vn /v1/*` routes to `9router-key-manager` on `127.0.0.1:3000`.
-- `9router-key-manager` applies key expiry/quota checks, model rewrite, traffic limiting, and failover, then proxies to 9router on `127.0.0.1:20128`.
-- 9router stores upstream key/runtime state in `/root/.9router/db/data.sqlite`.
-- Key-manager stores policy, alert, and imported usage state in `/root/.local/state/9router-key-manager/manager.sqlite`.
+Keep service ports private. Caddy is the public entry point. Set `TRUST_PROXY=127.0.0.1` in the key-manager service environment so forwarded client IPs are trusted only from the loopback proxy. Keep `SHUTDOWN_GRACE_MS=60000` to allow active requests and streams up to 60 seconds to finish during shutdown.
 
-## Runtime Hardening
+## Low-downtime deploy
 
-Keep backend ports private. The services should listen locally and Caddy should be the only public path.
+Prepare the Caddy retry window before restarting the service. Add the retry directives to the `127.0.0.1:13002` reverse proxy in `/etc/caddy/9router-migration.caddy`, keeping the existing host and path matchers:
 
-```ini
-# /etc/systemd/system/9router-key-manager.service.d/scale-hardening.conf
-[Service]
-Environment=HOST=127.0.0.1
-Environment=API_KEY_CACHE_TTL_MS=5000
-Environment=TRAFFIC_LOG_LIMITER_SNAPSHOT=false
+```caddyfile
+reverse_proxy 127.0.0.1:13002 {
+	lb_try_duration 15s
+	lb_try_interval 250ms
+}
 ```
 
-```ini
-# /etc/systemd/system/9router.service.d/listen-local.conf
-[Service]
-Environment=HOSTNAME=127.0.0.1
-```
-
-After writing drop-ins:
+Validate and reload Caddy before deploying the new application release:
 
 ```bash
-systemctl daemon-reload
-systemctl restart 9router.service
-systemctl restart 9router-key-manager.service
-ss -ltnp | grep -E ':(3000|20128)\b'
+sudo caddy validate --config /etc/caddy/9router-migration.caddy
+sudo systemctl reload caddy
 ```
 
-Expected: ports `3000` and `20128` bind to `127.0.0.1`, not `0.0.0.0`.
-
-## Journald Retention
-
-Successful proxy logs are compact by default. Keep host journal storage bounded too:
-
-```ini
-# /etc/systemd/journald.conf.d/9router-retention.conf
-[Journal]
-SystemMaxUse=500M
-RuntimeMaxUse=100M
-MaxRetentionSec=7day
-```
-
-Apply and compact existing journal files:
+Prepare a separate release directory as `nine-router`. Run install, tests, lint, type-check, and build before changing the live directory. Keep the current release available for rollback.
 
 ```bash
-systemctl restart systemd-journald
-journalctl --vacuum-size=500M
-journalctl --disk-usage
+cd /srv/9router/9router-key-manager-next
+npm ci
+npm test
+npx tsc --noEmit
+npm run lint
+npm run build
 ```
 
-## Storage Maintenance
-
-Dry-run first:
+Back up the live manager database while the service remains online. Set `KEY_MANAGER_DB` to the exact database path configured for the service. The backup script uses SQLite's online backup API and verifies the resulting database.
 
 ```bash
-cd /root/.openclaw/workspace/code/github/9router-key-manager
-npm run ops:maintain-key-manager-storage
+cd /srv/9router/9router-key-manager-next
+KEY_MANAGER_DB=/path/from/service/config node backups/backup-manager-db.cjs /srv/9router/backups/manager-before-deploy.sqlite
 ```
 
-Apply during a short maintenance window after stopping writers:
+Set `TRUST_PROXY=127.0.0.1` in the key-manager service environment. Then switch the prepared release into the configured code directory and restart both services:
 
 ```bash
-systemctl stop gocinema-assistant-bot.service
-systemctl stop 9router-key-manager.service
-npm run ops:maintain-key-manager-storage -- --apply
-systemctl start 9router-key-manager.service
-systemctl start gocinema-assistant-bot.service
+cd /srv/9router
+mv 9router-key-manager-migrated 9router-key-manager-previous
+mv 9router-key-manager-next 9router-key-manager-migrated
+sudo systemctl restart 9router-key-manager.service gocinema-assistant-bot.service
 ```
 
-The command backs up `manager.sqlite` before writes, deduplicates logical `usage_events`, rewrites surviving signatures to the canonical no-cost form, clears expired public image file references, deletes expired image files when present, and runs `VACUUM` unless `--no-vacuum` is passed.
-
-## Verification
-
-After rollout:
+Check unit state, the local health endpoint, and both public hosts. Set `SMOKE_API_KEY` to an available test key in the shell before the authenticated `/v1/models` request.
 
 ```bash
-systemctl show 9router.service --property=ActiveState,SubState,NRestarts,ExecMainStatus,Result,MainPID
-systemctl show 9router-key-manager.service --property=ActiveState,SubState,NRestarts,ExecMainStatus,Result,MainPID
-curl -sS http://127.0.0.1:3000/api/health
-curl -k -sS -o /tmp/gocinema-check -w "code=%{http_code} total=%{time_total}\n" https://user.gocinema.io.vn/check
-curl -k -sS -o /tmp/gocinema-models -w "code=%{http_code} total=%{time_total}\n" https://gocinema.io.vn/v1/models
+sudo systemctl show 9router-key-manager.service gocinema-assistant-bot.service --property=ActiveState,SubState,NRestarts,ExecMainStatus,Result
+curl --fail http://127.0.0.1:13002/api/health
+curl --fail https://admin.flowgiare.com/api/health
+curl --fail -H "Authorization: Bearer ${SMOKE_API_KEY}" https://9router.flowgiare.com/v1/models
 ```
 
-Recent healthy key-manager proxy logs should include `queuedMs`, `upstreamMs`, `upstreamTimeoutMs`, and no large `limiter` array unless `TRAFFIC_LOG_LIMITER_SNAPSHOT=true`.
+If smoke checks fail, move the failed directory aside, restore the previous directory name, and restart both services:
 
-## When To Move Beyond SQLite
+```bash
+cd /srv/9router
+mv 9router-key-manager-migrated 9router-key-manager-failed
+mv 9router-key-manager-previous 9router-key-manager-migrated
+sudo systemctl restart 9router-key-manager.service gocinema-assistant-bot.service
+```
 
-Do not move to Postgres/Redis just because SQLite files are visible. Consider a larger redesign only when one of these becomes true:
+After a successful deploy, inspect the skip-audit prune count, then apply the batched cleanup. Each delete transaction handles at most 5,000 rows and apply ends with `wal_checkpoint(TRUNCATE)`.
 
-- multiple key-manager instances must share quota state;
-- usage import or summary queries become a measurable latency source;
-- write volume makes `manager.sqlite` maintenance disruptive;
-- queue/concurrency state must be shared across VPS instances.
+```bash
+cd /srv/9router/9router-key-manager-migrated
+npm run ops:maintain-key-manager-storage -- --prune-auto-enable-skips
+npm run ops:maintain-key-manager-storage -- --prune-auto-enable-skips --apply
+```
 
-Until then, the lighter path is to keep SQLite, compact logs, cache hot-path key lookups, and run storage maintenance periodically.
+## Storage and runtime checks
+
+The watcher aggregates usage in SQLite, imports 9router usage history in batches, and runs `wal_checkpoint(PASSIVE)` on each tick. The database schema configures a 64 MiB journal size limit. `openDb` waits up to five seconds for SQLite locks.
+
+The regular storage maintenance command keeps its existing dry-run default. It can deduplicate imported usage rows and perform a vacuum on apply. Run the dedicated `--prune-auto-enable-skips` option for live audit cleanup because it deletes in short transactions and does not invoke the full-table maintenance path.
+
+Check service health and recent restart counts after maintenance:
+
+```bash
+sudo systemctl show 9router-key-manager.service gocinema-assistant-bot.service --property=ActiveState,SubState,NRestarts,ExecMainStatus,Result
+curl --fail http://127.0.0.1:13002/api/health
+```

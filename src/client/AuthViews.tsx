@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { KeyUsageSummary } from '../shared/types';
+import type { PublicKeyCheckResult } from '../shared/types';
 import { api } from './api';
 import { fmt, pct, publicDateTime, vnDateTime } from './format';
 import { dict, type Lang, statusLabel } from './i18n';
@@ -7,7 +7,7 @@ import { dict, type Lang, statusLabel } from './i18n';
 export function PublicCheck({ lang, setLang }: { lang: Lang; setLang: (l: Lang) => void }) {
   const t = dict[lang];
   const [key, setKey] = useState('');
-  const [result, setResult] = useState<Omit<KeyUsageSummary, 'modelUsage' | 'models'> | null>(null);
+  const [result, setResult] = useState<PublicKeyCheckResult | null>(null);
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -17,7 +17,7 @@ export function PublicCheck({ lang, setLang }: { lang: Lang; setLang: (l: Lang) 
     setResult(null);
     setLoading(true);
     try {
-      setResult(await api<Omit<KeyUsageSummary, 'modelUsage' | 'models'>>('/api/public/key-check', { method: 'POST', body: JSON.stringify({ key }) }));
+      setResult(await api<PublicKeyCheckResult>('/api/public/key-check', { method: 'POST', body: JSON.stringify({ key }) }));
     } catch {
       setErr(t.notFound);
     } finally {
@@ -25,7 +25,7 @@ export function PublicCheck({ lang, setLang }: { lang: Lang; setLang: (l: Lang) 
     }
   }
 
-  return <main className="login"><form className="loginBox publicBox" onSubmit={submit}><h1>{t.publicCheck}</h1><label>{t.lang}<select value={lang} onChange={e => setLang(e.target.value as Lang)}><option value="vi">Tiếng Việt</option><option value="en">English</option></select></label><label>{t.keyInput}<input value={key} onChange={e => setKey(e.target.value)} autoFocus /></label>{err && <p className="loginErr">{err}</p>}<button disabled={loading}>{loading ? '…' : t.check}</button>{result && <div className="publicResult"><p><b>{result.name}</b> <span className={`pill ${result.status}`}>{statusLabel(result.status, lang)}</span></p><p>{result.keyMasked}</p>{result.statusReason && (result.status === 'inactive' || result.status === 'expired' || result.status === 'danger') && <p className="publicReason">{result.statusReason}</p>}<div className="stats"><label>{t.tokens}<b>{fmt(result.total)}</b></label><label>{t.usage}<b>{pct(result.percentOfLimit)}</b></label><label>{t.daily}<b>{fmt(result.tokenLimit)}</b></label><label>{t.expires}<b>{publicDateTime(result.expiresAt)}</b></label><label>{t.last}<b>{vnDateTime(result.lastUsageAt)}</b></label><label>{t.window}<b>{result.resetPolicy}</b></label></div></div>}</form></main>;
+  return <main className="login"><form className="loginBox publicBox" onSubmit={submit}><h1>{t.publicCheck}</h1><label>{t.lang}<select value={lang} onChange={e => setLang(e.target.value as Lang)}><option value="vi">Tiếng Việt</option><option value="en">English</option></select></label><label>{t.keyInput}<input value={key} onChange={e => setKey(e.target.value)} autoFocus /></label>{err && <p className="loginErr">{err}</p>}<button disabled={loading}>{loading ? '…' : t.check}</button>{result && <div className="publicResult"><p><b>{result.name}</b> <span className={`pill ${result.status}`}>{statusLabel(result.status, lang)}</span></p>{result.statusReason && (result.status === 'inactive' || result.status === 'expired' || result.status === 'danger') && <p className="publicReason">{result.statusReason}</p>}<div className="stats"><label>{t.tokens}<b>{fmt(result.total)}</b></label><label>{t.usage}<b>{pct(result.percentOfLimit)}</b></label><label>{t.daily}<b>{fmt(result.tokenLimit)}</b></label><label>{t.expires}<b>{publicDateTime(result.expiresAt)}</b></label><label>{t.last}<b>{vnDateTime(result.lastUsageAt)}</b></label><label>{t.window}<b>{result.resetPolicy}</b></label></div></div>}</form></main>;
 }
 
 export function Login({ lang, setLang, onOk }: { lang: Lang; setLang: (l: Lang) => void; onOk: () => void }) {
