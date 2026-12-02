@@ -38,7 +38,7 @@ function hasSqliteApiKeys(filePath: string): boolean {
   }
 }
 
-function toggleSqliteApiKey(keyId: string, isActive: boolean, baseDir: string | undefined, now: Date): StorageToggleResult | null {
+function toggleSqliteApiKey(keyId: string, isActive: boolean, baseDir: string | undefined, _now: Date): StorageToggleResult | null {
   const target = sqlitePath(baseDir);
   if (!hasSqliteApiKeys(target)) return null;
   const db = new Database(target, { fileMustExist: true });

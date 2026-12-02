@@ -36,6 +36,9 @@ function quotaSummary(overrides: Partial<KeyUsageSummary> = {}): KeyUsageSummary
     actualPrompt: 4000,
     actualCompletion: 4500,
     actualTotal: 8500,
+    actualCacheRead: 0,
+    actualCacheCreation: 0,
+    actualReasoning: 0,
     dedupedRequests: 11,
     duplicateRequests: 0,
     duplicateTokens: 0,
@@ -43,6 +46,9 @@ function quotaSummary(overrides: Partial<KeyUsageSummary> = {}): KeyUsageSummary
     prompt: 4000,
     completion: 4500,
     total: 8500,
+    cacheRead: 0,
+    cacheCreation: 0,
+    reasoning: 0,
     cost: 0,
     percentOfLimit: 85,
     firstUsageAt: '2026-05-24T01:00:00.000Z',
@@ -98,6 +104,9 @@ describe('bot formatting', () => {
         actualPrompt: 4000,
         actualCompletion: 4500,
         actualTotal: 8500,
+        actualCacheRead: 0,
+        actualCacheCreation: 0,
+        actualReasoning: 0,
         dedupedRequests: 11,
         duplicateRequests: 0,
         duplicateTokens: 0,
@@ -105,6 +114,9 @@ describe('bot formatting', () => {
         prompt: 4000,
         completion: 4500,
         total: 8500,
+        cacheRead: 0,
+        cacheCreation: 0,
+        reasoning: 0,
         cost: 0,
         percentOfLimit: 85,
         firstUsageAt: '2026-05-24T01:00:00.000Z',
@@ -129,6 +141,7 @@ describe('bot formatting', () => {
     expect(message).toContain('Lần dùng gần nhất: 09:00 24/05/2026');
     expect(message).not.toContain('Token usage above 80%');
     expect(message).not.toContain('Trạng thái: warning');
+    expect(message).not.toContain('Ảnh hôm nay');
   });
 
   it('formats key expiry and remaining days on the quota dashboard', () => {
@@ -201,6 +214,9 @@ describe('bot formatting', () => {
         actualPrompt: 3_000_000,
         actualCompletion: 3_906_298,
         actualTotal: 6_906_298,
+        actualCacheRead: 0,
+        actualCacheCreation: 0,
+        actualReasoning: 0,
         dedupedRequests: 136,
         duplicateRequests: 0,
         duplicateTokens: 0,
@@ -208,6 +224,9 @@ describe('bot formatting', () => {
         prompt: 3_000_000,
         completion: 3_906_298,
         total: 6_906_298,
+        cacheRead: 0,
+        cacheCreation: 0,
+        reasoning: 0,
         cost: 0,
         percentOfLimit: 6.906298,
         firstUsageAt: '2026-05-24T01:00:00.000Z',

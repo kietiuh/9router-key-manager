@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
-import { readApiKeys, readUsageHistorySince } from '../parsers/reader.js';
-import { summarizeKeyUsage } from './usage.js';
-import { ingestUsageHistory, readStoredUsageForKeys } from './usageStore.js';
+import { iterateUsageHistorySince, readApiKeys } from '../parsers/reader.js';
+import { multiplierEventsForPolicy, summarizeAggregatedKeyUsage } from './usage.js';
+import { aggregateStoredUsageForKeys, ingestUsageHistory } from './usageStore.js';
 import { evaluateLimits, shouldEmitAlert, writeAudit } from './policies.js';
 import { atomicDisableApiKey, atomicEnableApiKey } from './atomic9router.js';
 import { enqueueBotQuotaAlertJobs } from './botAlertQueue.js';
@@ -25,6 +25,7 @@ function restoreNewDailyWindows(db: Database.Database, keys: ReturnType<typeof r
     const expired = !!policy.expires_at && policy.expires_at <= new Date().toISOString();
     if (expired) {
       writeAudit(db, row.key_id, 'auto.enable.skip', `Daily window reset but key is expired (${policy.expires_at}); keeping disabled (${row.disabled_for_window_start} → ${policy.window_start})`);
+      db.prepare('UPDATE auto_disabled_keys SET disabled_for_window_start = ? WHERE key_id = ?').run(policy.window_start, row.key_id);
       continue;
     }
 
@@ -41,11 +42,18 @@ function restoreNewDailyWindows(db: Database.Database, keys: ReturnType<typeof r
 export function runWatcherOnce(db: Database.Database, options: WatcherOptions = {}) {
   const keys = readApiKeys(options.baseDir);
   const policies = resolvedPolicies(db);
-  ingestUsageHistory(db, readUsageHistorySince(usageImportSince(db, Number(process.env.USAGE_REFRESH_OVERLAP_MS ?? 5 * 60_000)), options.baseDir));
-  const usage = readStoredUsageForKeys(db, usageFiltersForPolicies(keys, policies));
+  for (const batch of iterateUsageHistorySince(usageImportSince(db, Number(process.env.USAGE_REFRESH_OVERLAP_MS ?? 5 * 60_000)), options.baseDir)) {
+    ingestUsageHistory(db, batch);
+  }
+  const policyById = new Map(policies.map(policy => [policy.key_id, policy]));
+  const keyIdByApiKey = new Map(keys.map(key => [key.key, key.id]));
+  const usage = aggregateStoredUsageForKeys(db, usageFiltersForPolicies(keys, policies).map(filter => {
+    const policy = policyById.get(keyIdByApiKey.get(filter.apiKey) ?? '');
+    return { ...filter, events: multiplierEventsForPolicy(policy) };
+  }));
   const restored = restoreNewDailyWindows(db, keys, policies, options);
   const keysAfterRestore = restored.length ? readApiKeys(options.baseDir) : keys;
-  const summaries = summarizeKeyUsage(keysAfterRestore, usage, policies);
+  const summaries = summarizeAggregatedKeyUsage(keysAfterRestore, usage, policies);
   const botAlertJobs = enqueueBotQuotaAlertJobs(db, summaries, keysAfterRestore);
   const events = evaluateLimits(summaries);
   const actions: any[] = [...restored];
@@ -76,6 +84,7 @@ export function runWatcherOnce(db: Database.Database, options: WatcherOptions = 
       actions.push(event);
     }
   }
+  db.pragma('wal_checkpoint(PASSIVE)');
   return { summaries, events, actions, botAlertJobs };
 }
 

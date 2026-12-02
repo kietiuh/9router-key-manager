@@ -11,6 +11,7 @@ export function defaultStateDir(): string {
 export function openDb(dbPath = process.env.KEY_MANAGER_DB ?? path.join(defaultStateDir(), 'manager.sqlite')): Database.Database {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   const db = new Database(dbPath);
+  db.pragma('busy_timeout = 5000');
   migrate(db);
   return db;
 }

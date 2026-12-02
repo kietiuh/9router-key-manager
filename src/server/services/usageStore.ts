@@ -76,7 +76,122 @@ type StoredUsageRow = {
 export type StoredUsageKeyFilter = {
   apiKey: string;
   sinceIso?: string | null;
+  untilIso?: string | null;
 };
+
+export type AggregatedUsage = {
+  key: string;
+  model: string;
+  requests: number;
+  duplicateRequests: number;
+  duplicateTokens: number;
+  prompt: number;
+  completion: number;
+  total: number;
+  cacheRead: number;
+  cacheCreation: number;
+  reasoning: number;
+  actualPrompt: number;
+  actualCompletion: number;
+  actualTotal: number;
+  actualCacheRead: number;
+  actualCacheCreation: number;
+  actualReasoning: number;
+  cost: number;
+  firstUsageAt: string | null;
+  lastUsageAt: string | null;
+  firstUsageId: number | null;
+};
+
+export function aggregateStoredUsageForKeys(
+  db: Database.Database,
+  filters: Array<StoredUsageKeyFilter & { events?: Array<{ multiplier: number; effective_at: string }> }>,
+): AggregatedUsage[] {
+  const rows: AggregatedUsage[] = [];
+  const query = db.prepare(`WITH ranked AS (
+    SELECT api_key, model, timestamp, provider, connection_id, cost,
+      prompt_tokens, completion_tokens, total_tokens,
+      cache_read_input_tokens, cache_creation_input_tokens, reasoning_tokens,
+      id,
+      FIRST_VALUE(id) OVER (
+        PARTITION BY api_key, COALESCE(model, '?')
+        ORDER BY timestamp ASC, id ASC
+      ) model_first_usage_id,
+      ROW_NUMBER() OVER (
+        PARTITION BY api_key, COALESCE(provider, ''), COALESCE(connection_id, ''), timestamp,
+          COALESCE(model, ''), COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0),
+          COALESCE(total_tokens, COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0))
+        ORDER BY
+          (cache_read_input_tokens IS NOT NULL) + (cache_creation_input_tokens IS NOT NULL) + (reasoning_tokens IS NOT NULL) DESC,
+          (cost IS NULL) ASC, cost ASC, id ASC
+      ) duplicate_rank
+    FROM usage_events
+    WHERE api_key = ? AND (? IS NULL OR timestamp >= ?) AND (? IS NULL OR timestamp < ?)
+  )
+  SELECT COALESCE(model, '?') model,
+    COUNT(*) requests,
+    0 duplicateRequests, 0 duplicateTokens,
+    SUM(ROUND(COALESCE(prompt_tokens, 0) * ?)) prompt,
+    SUM(ROUND(COALESCE(completion_tokens, 0) * ?)) completion,
+    SUM(CASE WHEN total_tokens IS NOT NULL THEN ROUND(total_tokens * ?) ELSE ROUND(COALESCE(prompt_tokens, 0) * ?) + ROUND(COALESCE(completion_tokens, 0) * ?) END) total,
+    SUM(ROUND(COALESCE(cache_read_input_tokens, 0) * ?)) cacheRead,
+    SUM(ROUND(COALESCE(cache_creation_input_tokens, 0) * ?)) cacheCreation,
+    SUM(ROUND(COALESCE(reasoning_tokens, 0) * ?)) reasoning,
+    SUM(COALESCE(prompt_tokens, 0)) actualPrompt,
+    SUM(COALESCE(completion_tokens, 0)) actualCompletion,
+    SUM(COALESCE(total_tokens, COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0))) actualTotal,
+    SUM(COALESCE(cache_read_input_tokens, 0)) actualCacheRead,
+    SUM(COALESCE(cache_creation_input_tokens, 0)) actualCacheCreation,
+    SUM(COALESCE(reasoning_tokens, 0)) actualReasoning,
+    SUM(COALESCE(cost, 0) * ?) cost,
+    MIN(timestamp) firstUsageAt, MAX(timestamp) lastUsageAt, MIN(model_first_usage_id) firstUsageId
+  FROM ranked WHERE duplicate_rank = 1 GROUP BY COALESCE(model, '?')
+  UNION ALL
+  SELECT COALESCE(model, '?') model, 0 requests,
+    SUM(CASE WHEN duplicate_rank > 1 THEN 1 ELSE 0 END) duplicateRequests,
+    SUM(CASE WHEN duplicate_rank > 1 THEN COALESCE(total_tokens, COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)) ELSE 0 END) duplicateTokens,
+    0 prompt, 0 completion, 0 total, 0 cacheRead, 0 cacheCreation, 0 reasoning,
+    0 actualPrompt, 0 actualCompletion, 0 actualTotal, 0 actualCacheRead, 0 actualCacheCreation, 0 actualReasoning,
+    0 cost, NULL firstUsageAt, NULL lastUsageAt, NULL firstUsageId
+  FROM ranked WHERE duplicate_rank > 1 GROUP BY COALESCE(model, '?')`);
+
+  for (const filter of filters) {
+    if (!filter.apiKey) continue;
+    const events = [...(filter.events ?? [])].filter(event => event.effective_at).sort((a, b) => a.effective_at.localeCompare(b.effective_at));
+    let factor = 1;
+    for (const event of events) if (!filter.sinceIso || event.effective_at <= filter.sinceIso) factor = Math.max(0, event.multiplier); else break;
+    const boundaries = events.filter(event => (!filter.sinceIso || event.effective_at > filter.sinceIso) && (!filter.untilIso || event.effective_at < filter.untilIso));
+    const segments: Array<{ start: string | null; end: string | null; factor: number }> = [];
+    let start: string | null = filter.sinceIso ?? null;
+    for (const event of boundaries) {
+      segments.push({ start, end: event.effective_at, factor });
+      start = event.effective_at;
+      factor = Math.max(0, event.multiplier);
+    }
+    segments.push({ start, end: filter.untilIso ?? null, factor });
+
+    for (const segment of segments) {
+      const part = query.all(filter.apiKey, segment.start, segment.start, segment.end, segment.end,
+        segment.factor, segment.factor, segment.factor, segment.factor, segment.factor,
+        segment.factor, segment.factor, segment.factor, segment.factor) as Array<Record<string, unknown>>;
+      for (const row of part) rows.push({
+        key: filter.apiKey,
+        model: String(row.model ?? '?'),
+        requests: Number(row.requests ?? 0),
+        duplicateRequests: Number(row.duplicateRequests ?? 0),
+        duplicateTokens: Number(row.duplicateTokens ?? 0),
+        prompt: Number(row.prompt ?? 0), completion: Number(row.completion ?? 0), total: Number(row.total ?? 0),
+        cacheRead: Number(row.cacheRead ?? 0), cacheCreation: Number(row.cacheCreation ?? 0), reasoning: Number(row.reasoning ?? 0),
+        actualPrompt: Number(row.actualPrompt ?? 0), actualCompletion: Number(row.actualCompletion ?? 0), actualTotal: Number(row.actualTotal ?? 0),
+        actualCacheRead: Number(row.actualCacheRead ?? 0), actualCacheCreation: Number(row.actualCacheCreation ?? 0), actualReasoning: Number(row.actualReasoning ?? 0),
+        cost: Number(row.cost ?? 0), firstUsageAt: row.firstUsageAt == null ? null : String(row.firstUsageAt),
+        lastUsageAt: row.lastUsageAt == null ? null : String(row.lastUsageAt),
+        firstUsageId: row.firstUsageId == null ? null : Number(row.firstUsageId),
+      });
+    }
+  }
+  return rows;
+}
 
 const storedUsageSelect = `SELECT api_key, model, provider, connection_id, timestamp, cost, prompt_tokens, completion_tokens, total_tokens, cache_read_input_tokens, cache_creation_input_tokens, reasoning_tokens FROM usage_events`;
 

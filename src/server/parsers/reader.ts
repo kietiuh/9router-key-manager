@@ -118,6 +118,61 @@ export function readUsageHistorySince(sinceIso?: string, baseDir?: string): Usag
   return sinceIso ? rows.filter(row => row.timestamp >= sinceIso) : rows;
 }
 
+export function* iterateUsageHistorySince(sinceIso?: string, baseDir?: string, batchSize = 5000): Generator<UsageRecord[]> {
+  const pathname = dataSqlitePath(baseDir);
+  if (fileExists(pathname)) {
+    let db: Database.Database | undefined;
+    try {
+      db = new Database(pathname, { readonly: true, fileMustExist: true });
+      const limit = Math.max(1, Math.floor(batchSize));
+      let cursorTimestamp: string | null = null;
+      let cursorId = 0;
+      while (true) {
+        const firstPage = cursorTimestamp === null;
+        const rows = (firstPage
+          ? db.prepare(`SELECT id, timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta
+              FROM usageHistory ${sinceIso ? 'WHERE timestamp >= ?' : ''} ORDER BY timestamp ASC, id ASC LIMIT ?`)
+            .all(...(sinceIso ? [sinceIso, limit] : [limit]))
+          : db.prepare(`SELECT id, timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta
+              FROM usageHistory WHERE timestamp > ? OR (timestamp = ? AND id > ?) ORDER BY timestamp ASC, id ASC LIMIT ?`)
+            .all(cursorTimestamp, cursorTimestamp, cursorId, limit)) as any[];
+        if (!rows.length) return;
+        const last = rows[rows.length - 1];
+        cursorTimestamp = String(last.timestamp);
+        cursorId = Number(last.id);
+        yield rows.map(row => UsageRecordSchema.parse({
+          apiKey: row.apiKey ?? undefined,
+          model: row.model ?? undefined,
+          timestamp: String(row.timestamp),
+          cost: row.cost == null ? undefined : Number(row.cost),
+          provider: row.provider ?? undefined,
+          connectionId: row.connectionId ?? undefined,
+          endpoint: row.endpoint ?? undefined,
+          status: row.status ?? undefined,
+          tokens: parseTokens(row.tokens, row.promptTokens, row.completionTokens),
+        }));
+      }
+    } catch {
+      // Fall back to the JSON source if the optional 9router SQLite schema is unavailable.
+    } finally {
+      db?.close();
+    }
+  }
+
+  const history = UsageSchema.parse(readJson(usageJsonPath(baseDir))).history;
+  const limit = Math.max(1, Math.floor(batchSize));
+  let batch: UsageRecord[] = [];
+  for (const row of history) {
+    if (sinceIso && row.timestamp < sinceIso) continue;
+    batch.push(row);
+    if (batch.length >= limit) {
+      yield batch;
+      batch = [];
+    }
+  }
+  if (batch.length) yield batch;
+}
+
 export function usageSourceStatus(baseDir?: string) {
   const sqlitePath = dataSqlitePath(baseDir);
   const hasSqlite = fileExists(sqlitePath);

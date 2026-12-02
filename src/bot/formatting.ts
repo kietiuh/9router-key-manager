@@ -287,9 +287,6 @@ export function formatQuotaMessage(args: {
     : `Đã dùng: ${formatNumber(summary.total)} token (không giới hạn)`;
   const remaining = remainingTokens(summary);
   const resetAt = summary.windowEnd ?? null;
-  const imageLine = summary.imageDailyLimit
-    ? `🖼 Ảnh hôm nay: ${formatNumber(summary.imageDailyUsed)} / ${formatNumber(summary.imageDailyLimit)}`
-    : `🖼 Ảnh hôm nay: ${formatNumber(summary.imageDailyUsed)}`;
   const alerts = args.alertsEnabled
     ? `🔔 Cảnh báo quota: bật, ngưỡng ${args.alertThresholdPercent}%`
     : `🔕 Cảnh báo quota: đang tắt`;
@@ -308,7 +305,6 @@ export function formatQuotaMessage(args: {
   lines.push(...formatExpiryLines(summary, args.timezoneOffsetHours));
   lines.push(
     '',
-    imageLine,
     `🔁 Lượt gọi API: ${formatNumber(summary.req)}`,
     `🔄 Reset lúc: ${formatLocalDateTime(resetAt, args.timezoneOffsetHours)}`,
     `🕘 Lần dùng gần nhất: ${formatLocalDateTime(summary.lastUsageAt, args.timezoneOffsetHours)}`,

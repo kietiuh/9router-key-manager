@@ -85,7 +85,7 @@ describe('runWatcherOnce', () => {
     expect(out.actions.some((a: any) => a.action === 'auto.enable')).toBe(true);
   });
 
-  it('does not auto-enable an expired key after a daily quota window reset', () => {
+  it('does not auto-enable an expired key and logs the window skip once', () => {
     const { dir, db } = fixture();
     db.prepare('UPDATE key_policies SET reset_policy = ?, window_start = ?, expires_at = ? WHERE key_id = ?')
       .run('daily', '2026-01-01T00:00:00.000Z', '2026-01-01T12:00:00.000Z', 'a');
@@ -94,10 +94,12 @@ describe('runWatcherOnce', () => {
     parsed.apiKeys[0].isActive = false;
     fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(parsed));
     const out = runWatcherOnce(db, { baseDir: dir, hardDisable: true });
+    runWatcherOnce(db, { baseDir: dir, hardDisable: true });
     const after = JSON.parse(fs.readFileSync(path.join(dir, 'db.json'), 'utf8'));
     expect(after.apiKeys[0].isActive).toBe(false);
     expect(out.actions.some((a: any) => a.action === 'auto.enable')).toBe(false);
     expect(db.prepare('SELECT COUNT(*) as n FROM auto_disabled_keys WHERE key_id = ?').get('a')).toMatchObject({ n: 1 });
+    expect(db.prepare("SELECT COUNT(*) as n FROM audit_log WHERE key_id = ? AND action = 'auto.enable.skip'").get('a')).toMatchObject({ n: 1 });
   });
 
   it('hard-disables based on historical multiplied billable total, not raw actual tokens', () => {
