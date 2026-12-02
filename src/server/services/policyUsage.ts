@@ -45,7 +45,10 @@ export function usageImportSince(db: Database.Database, overlapMs: number): stri
   return new Date(Math.max(0, latestMs - overlapMs)).toISOString();
 }
 
-export function usageFiltersForPolicies(keys: Array<Pick<ApiKeyRecord, 'id' | 'key'>>, policies: Array<{ key_id: string; window_start?: string | null }>) {
+export function usageFiltersForPolicies(keys: Array<Pick<ApiKeyRecord, 'id' | 'key'>>, policies: Array<{ key_id: string; window_start?: string | null; window_end?: string | null }>) {
   const policyById = new Map(policies.map(policy => [policy.key_id, policy]));
-  return keys.map(key => ({ apiKey: key.key, sinceIso: policyById.get(key.id)?.window_start }));
+  return keys.map(key => {
+    const policy = policyById.get(key.id);
+    return { apiKey: key.key, sinceIso: policy?.window_start, untilIso: policy?.window_end ?? null };
+  });
 }

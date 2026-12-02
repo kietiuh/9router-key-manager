@@ -31,7 +31,7 @@ Authorization: Bearer sk-your-key
 }
 ```
 
-Token fields follow the quota window and include the configured usage multiplier. `percentOfLimit` is `null` when no token limit is configured. `nextResetAt` is populated for daily and monthly policies. Manual and custom policies return `null`.
+Token fields are counted within the current quota window and match what the quota limiter enforces. `percentOfLimit` is `null` when no token limit is configured. `nextResetAt` is populated for daily and monthly policies. Manual and custom policies return `null`.
 
 ## `GET /api/public/v1/usage/models`
 
@@ -51,10 +51,10 @@ x-api-key: sk-your-key
 }
 ```
 
-Per-model history is available from `trackedSince`. Requests before that time have no requested-model breakdown. Model token totals include the configured usage multiplier.
+Per-model history is available from `trackedSince`. Requests before that time have no requested-model breakdown.
 
 ## Limits and errors
 
 Each API key and client IP is limited to 60 requests per minute. Loopback requests skip the IP bucket. A `429` response includes `Retry-After` in seconds. Invalid dates, reversed ranges, and ranges longer than 90 days return `400`.
 
-Responses contain only client-facing quota and requested-model data. They omit key identifiers, key material, multipliers, actual/raw token values, costs, served models, providers, connection IDs, notes, action-on-limit settings, duplicate counters, and rate-limit or model-whitelist configuration. Public usage routes return `Access-Control-Allow-Origin: *` without credential support. Other routes retain the configured application CORS policy.
+Responses contain only client-facing quota and requested-model data. Public usage routes return `Access-Control-Allow-Origin: *` without credential support. Other routes retain the configured application CORS policy.
